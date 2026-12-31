@@ -1672,6 +1672,41 @@ class TestOAEP:
             )
 
 
+# RSA-2048-2 from OpenSSL's implicit rejection test vectors
+# (test/recipes/30-test_evp_data/evppkey_rsa_common.txt).
+_RSA_2048_IMPLICIT_REJECTION_KEY_PEM = b"\n".join(
+    [
+        b"-----BEGIN RSA PRIVATE KEY-----",
+        b"MIIEowIBAAKCAQEAyMyDlxQJjaVsqiNkD5PciZfBY3KWj8Gwxt9RE8HJTosh5IrS",
+        b"KX5lQZARtObY9ec7G3iyV0ADIdHva2AtTsjOjRQclJBetK0wZjmkkgZTS25/JgdC",
+        b"Ppff/RM8iNchOZ3vvH6WzNy9fzquH+iScSv7SSmBfVEWZkQKH6y3ogj16hZZEK3Y",
+        b"o/LUlyAjYMy2MgJPDQcWnBkY8xb3lLFDrvVOyHUipMApePlomYC/+/ZJwwfoGBm/",
+        b"+IQJY41IvZS+FStZ/2SfoL1inQ/6GBPDq/S1a9PC6lRl3/oUWJKSqdiiStJr5+4F",
+        b"EHQbY4LUPIPVv6QKRmE9BivkRVF9vK8MtOGnaQIDAQABAoIBABRVAQ4PLVh2Y6Zm",
+        b"pv8czbvw7dgQBkbQKgI5IpCJksStOeVWWSlybvZQjDpxFY7wtv91HTnQdYC7LS8G",
+        b"MhBELQYD/1DbvXs1/iybsZpHoa+FpMJJAeAsqLWLeRmyDt8yqs+/Ua20vEthubfp",
+        b"aMqk1XD3DvGNgGMiiJPkfUOe/KeTJZvPLNEIo9hojN8HjnrHmZafIznSwfUiuWlo",
+        b"RimpM7quwmgWJeq4T05W9ER+nYj7mhmc9xAj4OJXsURBszyE07xnyoAx0mEmGBA6",
+        b"egpAhEJi912IkM1hblH5A1SI/W4Jnej/bWWk/xGCVIB8n1jS+7qLoVHcjGi+NJyX",
+        b"eiBOBMECgYEA+PWta6gokxvqRZuKP23AQdI0gkCcJXHpY/MfdIYColY3GziD7UWe",
+        b"z5cFJkWe3RbgVSL1pF2UdRsuwtrycsf4gWpSwA0YCAFxY02omdeXMiL1G5N2MFSG",
+        b"lqn32MJKWUl8HvzUVc+5fuhtK200lyszL9owPwSZm062tcwLsz53Yd0CgYEAznou",
+        b"O0mpC5YzChLcaCvfvfuujdbcA7YUeu+9V1dD8PbaTYYjUGG3Gv2crS00Al5WrIaw",
+        b"93Q+s14ay8ojeJVCRGW3Bu0iF15XGMjHC2cD6o9rUQ+UW+SOWja7PDyRcytYnfwF",
+        b"1y2AkDGURSvaITSGR+xylD8RqEbmL66+jrU2sP0CgYB2/hXxiuI5zfHfa0RcpLxr",
+        b"uWjXiMIZM6T13NKAAz1nEgYswIpt8gTB+9C+RjB0Q+bdSmRWN1Qp1OA4yiVvrxyb",
+        b"3pHGsXt2+BmV+RxIy768e/DjSUwINZ5OjNalh9e5bWIh/X4PtcVXXwgu5XdpeYBx",
+        b"sru0oyI4FRtHMUu2VHkDEQKBgQCZiEiwVUmaEAnLx9KUs2sf/fICDm5zZAU+lN4a",
+        b"AA3JNAWH9+JydvaM32CNdTtjN3sDtvQITSwCfEs4lgpiM7qe2XOLdvEOp1vkVgeL",
+        b"9wH2fMaz8/3BhuZDNsdrNy6AkQ7ICwrcwj0C+5rhBIaigkgHW06n5W3fzziC5FFW",
+        b"FHGikQKBgGQ790ZCn32DZnoGUwITR++/wF5jUfghqd67YODszeUAWtnp7DHlWPfp",
+        b"LCkyjnRWnXzvfHTKvCs1XtQBoaCRS048uwZITlgZYFEWntFMqi76bqBE4FTSYUTM",
+        b"FinFUBBVigThM/RLfCRNrCW/kTxXuJDuSfVIJZzWNAT+9oWdz5da",
+        b"-----END RSA PRIVATE KEY-----",
+    ]
+)
+
+
 class TestRSADecryption:
     @pytest.mark.supported(
         only_if=lambda backend: backend.rsa_padding_supported(
@@ -1720,6 +1755,85 @@ class TestRSADecryption:
         private_key = RSA_KEY_2048.private_key(backend)
         with pytest.raises(ValueError):
             private_key.decrypt(b"\x00" * 256, padding.PKCS1v15())
+
+    @pytest.mark.supported(
+        only_if=lambda backend: (
+            backend.rsa_padding_supported(padding.PKCS1v15())
+            and backend._lib.Cryptography_HAS_IMPLICIT_RSA_REJECTION
+        ),
+        skip_message="Does not support PKCS1v1.5 implicit rejection.",
+    )
+    @pytest.mark.parametrize(
+        ("ciphertext", "message"),
+        [
+            # a random negative test case decrypting to empty
+            (
+                b"20aaa8adbbc593a924ba1c5c7990b5c2242ae4b99d0fe636a19a4cf754ed"
+                b"bcee774e472fe028160ed42634f8864900cb514006da642cae6ae8c7d087"
+                b"caebcfa6dad1551301e130344989a1d462d4164505f6393933450c67bc6d"
+                b"39d8f5160907cabc251b737925a1cf21e5c6aa5781b7769f6a2a583d97cc"
+                b"e008c0f8b6add5f0b2bd80bee60237aa39bb20719fe75749f4bc4e42466e"
+                b"f5a861ae3a92395c7d858d430bfe38040f445ea93fa2958b503539800ffa"
+                b"5ce5f8cf51fa8171a91f36cb4f4575e8de6b4d3f096ee140b938fd2f50ee"
+                b"13f0d050222e2a72b0a3069ff3a6738e82c87090caa5aed4fcbe882c4964"
+                b"6aa250b98f12f83c8d528113614a29e7",
+                b"",
+            ),
+            # invalid decrypting to max length message
+            (
+                b"48cceab10f39a4db32f60074feea473cbcdb7accf92e150417f76b44756b"
+                b"190e843e79ec12aa85083a21f5437e7bad0a60482e601198f9d86923239c"
+                b"8786ee728285afd0937f7dde12717f28389843d7375912b07b991f4fdb01"
+                b"90fced8ba665314367e8c5f9d2981d0f5128feeb46cb50fc237e64438a86"
+                b"df198dd0209364ae3a842d77532b66b7ef263b83b1541ed671b120dfd660"
+                b"462e2107a4ee7b964e734a7bd68d90dda61770658a3c242948532da32648"
+                b"687e0318286473f675b412d6468f013f14d760a358dfcad3cda2afeec5e2"
+                b"68a37d250c37f722f468a70dfd92d7294c3c1ee1e7f8843b7d16f9f37ef3"
+                b"5748c3ae93aa155cdcdfeb4e78567303",
+                b"22d850137b9eebe092b24f602dc5bb7918c16bd89ddbf20467b119d205f9"
+                b"c2e4bd7d2592cf1e532106e0f33557565923c73a02d4f09c0c22bea89148"
+                b"183e60317f7028b3aa1f261f91c979393101d7e15f4067e63979b3275165"
+                b"8ef769610fe97cf9cef3278b3117d384051c3b1d82c251c2305418c8f684"
+                b"0530e631aad63e70e20e025bcd8efb54c92ec6d3b106a2f8e64eeff7d384"
+                b"95b0fc50c97138af4b1c0a67a1c4e27b077b8439332edfa8608dfeae653c"
+                b"d6a628ac550395f7e74390e42c11682234870925eeaa1fa71b76cf1f2ee3"
+                b"bda69f6717033ff8b7c95c9799e7a3bea5e7e4a1c359772fb6b1c6e6c516"
+                b"661dfe30c3",
+            ),
+            # invalid, decrypting to a message with length taken from the PRF
+            (
+                b"1439e08c3f84c1a7fec74ce07614b20e01f6fa4e8c2a6cffdc3520d8889e"
+                b"5d9a950c6425798f85d4be38d300ea5695f13ecd4cb389d1ff5b82484b49"
+                b"4d6280ab7fa78e645933981cb934cce8bfcd114cc0e6811eefa47aae20af"
+                b"638a1cd163d2d3366186d0a07df0c81f6c9f3171cf3561472e98a6006bf7"
+                b"5ddb457bed036dcce199369de7d94ef2c68e8467ee0604eea2b300947916"
+                b"2a7891ba5c40cab17f49e1c438cb6eaea4f76ce23cce0e483ff0e96fa790"
+                b"ea15be67671814342d0a23f4a20262b6182e72f3a67cd289711503c85516"
+                b"a9ed225422f98b116f1ab080a80abd6f0216df88d8cfd67c139243be8dd7"
+                b"8502a7aaf6bc99d7da71bcdf627e7354",
+                b"0f9b",
+            ),
+        ],
+    )
+    def test_decrypt_invalid_decrypt_implicit_rejection(
+        self, ciphertext, message, backend
+    ):
+        # CVE-2023-50782: a PKCS#1 v1.5 padding error must not be
+        # observable (no exception), the key returns the deterministic
+        # synthetic message of the implicit rejection algorithm instead.
+        # Test vectors from OpenSSL (test/recipes/30-test_evp_data/
+        # evppkey_rsa_common.txt, "RSA-2048-2").
+        private_key = serialization.load_pem_private_key(
+            _RSA_2048_IMPLICIT_REJECTION_KEY_PEM,
+            password=None,
+            backend=backend,
+        )
+        assert isinstance(private_key, rsa.RSAPrivateKey)
+        ct = binascii.unhexlify(ciphertext)
+        pt = private_key.decrypt(ct, padding.PKCS1v15())
+        assert pt == binascii.unhexlify(message)
+        # Deterministic: the same ciphertext gives the same result.
+        assert private_key.decrypt(ct, padding.PKCS1v15()) == pt
 
     @pytest.mark.supported(
         only_if=lambda backend: backend.rsa_padding_supported(
