@@ -20,7 +20,7 @@ if [[ "${TYPE}" == "openssl" ]]; then
     pushd openssl
     git checkout "${VERSION}"
   else
-    curl -O "https://www.openssl.org/source/openssl-${VERSION}.tar.gz"
+    curl -LO "https://www.openssl.org/source/openssl-${VERSION}.tar.gz"  # seal: openssl.org/source now redirects to the GitHub release asset; -L follows it
     tar zxf "openssl-${VERSION}.tar.gz"
     pushd "openssl-${VERSION}"
   fi
@@ -66,10 +66,16 @@ elif [[ "${TYPE}" == "boringssl" ]]; then
   git clone https://boringssl.googlesource.com/boringssl
   pushd boringssl
   git checkout "${VERSION}"
+  # seal: drop `--size_t-is-usize` (line 16) from the bindgen call; current bindgen-cli
+  # removed that flag (size_t -> usize is now its default).
+  sed -i '16d' rust/CMakeLists.txt
   mkdir build
   pushd build
   # Find the default rust target based on what rustc is built for
-  cmake .. -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DRUST_BINDINGS="$(rustc -V --verbose | grep 'host: ' | sed 's/host: //')" -DCMAKE_INSTALL_PREFIX="${OSSL_PATH}"
+  # seal: the Jan 2023 BoringSSL builds with -Werror; ubuntu-24.04's GCC 13 adds warnings
+  # the 2023 runner's GCC did not emit. Keep them warnings.
+  SEAL_NOERR="-Wno-error=ignored-attributes -Wno-error=array-bounds -Wno-error=stringop-overflow -Wno-error=maybe-uninitialized -Wno-error=dangling-pointer"
+  cmake .. -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DRUST_BINDINGS="$(rustc -V --verbose | grep 'host: ' | sed 's/host: //')" -DCMAKE_INSTALL_PREFIX="${OSSL_PATH}" -DCMAKE_C_FLAGS="${SEAL_NOERR}" -DCMAKE_CXX_FLAGS="${SEAL_NOERR}"
   make -j"$(nproc)"
   make install
   # BoringSSL doesn't have a bin/openssl and we use that to detect success

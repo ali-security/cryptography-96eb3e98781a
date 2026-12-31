@@ -1,8 +1,7 @@
 name: Lock Issues
 on:
   workflow_dispatch:
-  schedule:
-    - cron: '0 0 * * *'
+  # seal: schedule trigger removed; it would fire on the fork
 
 permissions:
   issues: "write"

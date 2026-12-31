@@ -1,6 +1,7 @@
 name: Benchmark
 on:
-  pull_request: {}
+  # seal: pull_request trigger removed; it would fire on the fork
+  workflow_dispatch: {}
 
 permissions:
   contents: read

@@ -2,7 +2,9 @@
 
 case "${1}" in
     install)
-        VERSION=$(curl https://pypi.org/pypi/pyOpenSSL/json | jq -r .info.version)
+        # seal: the newest pyOpenSSL release at the 39.0.1 release (2023-02-07); the live
+        # PyPI JSON now reports a 2026 release that no longer supports this cryptography.
+        VERSION="23.0.0"
         git clone https://github.com/pyca/pyopenssl
         cd pyopenssl
         git checkout "$VERSION"

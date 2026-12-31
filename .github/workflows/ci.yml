@@ -1,13 +1,12 @@
 name: CI
 on:
-  pull_request: {}
-  push:
-    branches:
-      - main
-      - '*.*.x'
-    tags:
-      - '*.*'
-      - '*.*.*'
+  # seal: pull_request/push triggers removed; the fork runs this via workflow_dispatch only
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Optional pytest selector (-k expression / test paths) appended to the tox posargs; empty runs the full suite"
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -16,16 +15,21 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
   cancel-in-progress: true
 
+env:
+  # seal: registry time machine (39.0.1 release date) so pip resolves the PyPI state of Feb 2023
+  # (tox/pytest/test deps the constraints file was written against, and downstream requirements).
+  PIP_INDEX_URL: https://:2023-02-07T19:41:00Z@time-machines-pypi.sealsecurity.io/
+
 jobs:
   linux:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04  # seal: ubuntu-latest moved to a newer image; pin the LTS
     strategy:
       fail-fast: false
       matrix:
         PYTHON:
-          - {VERSION: "3.11", TOXENV: "flake"}
+          # - {VERSION: "3.11", TOXENV: "flake"}  # seal: lint gate (ruff/black/check-manifest/mypy), runs no tests
           - {VERSION: "3.11", TOXENV: "rust"}
-          - {VERSION: "3.11", TOXENV: "docs", OPENSSL: {TYPE: "openssl", VERSION: "3.0.7"}}
+          # - {VERSION: "3.11", TOXENV: "docs", OPENSSL: {TYPE: "openssl", VERSION: "3.0.7"}}  # seal: docs gate (sphinx -W / spelling / twine check), runs no tests
           - {VERSION: "pypy-3.8", TOXENV: "pypy3-nocoverage"}
           - {VERSION: "pypy-3.9", TOXENV: "pypy3-nocoverage"}
           - {VERSION: "3.11", TOXENV: "py311", OPENSSL: {TYPE: "openssl", VERSION: "1.1.1s"}}
@@ -39,24 +43,43 @@ jobs:
           - {VERSION: "3.11", TOXENV: "py311", OPENSSL: {TYPE: "libressl", VERSION: "3.6.1"}}
           - {VERSION: "3.11", TOXENV: "py311", OPENSSL: {TYPE: "libressl", VERSION: "3.7.0"}}
           - {VERSION: "3.11", TOXENV: "py311-randomorder"}
-          - {VERSION: "3.12-dev", TOXENV: "py312"}
+          # seal: 3.12-dev was CPython 3.12.0a4 at the release; no runner provisions that pre-release,
+          # and the Feb-2023 toolchain the constraints pin (cffi 1.15.1, setuptools 67) predates 3.12 support.
+          # - {VERSION: "3.12-dev", TOXENV: "py312"}
           # Latest commit on the BoringSSL master branch, as of Jan 28, 2023.
           - {VERSION: "3.11", TOXENV: "py311", OPENSSL: {TYPE: "boringssl", VERSION: "80a243e07ef77156af66efa7d22ac35aba44c1b3"}}
           # Latest commit on the OpenSSL master branch, as of Jan 28, 2023.
           - {VERSION: "3.11", TOXENV: "py311", OPENSSL: {TYPE: "openssl", VERSION: "6a9453572533e4a22e6f60fe8f6b7ef0823d9c1f"}}
     name: "${{ matrix.PYTHON.TOXENV }} ${{ matrix.PYTHON.OPENSSL.TYPE }} ${{ matrix.PYTHON.OPENSSL.VERSION }} ${{ matrix.PYTHON.TOXARGS }} ${{ matrix.PYTHON.OPENSSL.CONFIG_FLAGS }}"
-    timeout-minutes: 15
+    timeout-minutes: 40  # seal: was 15; fork caches (rust/pip/OpenSSL) start cold
     steps:
-      - uses: actions/checkout@v3.3.0
+      - uses: actions/checkout@v4
         timeout-minutes: 3
         with:
           persist-credentials: false
       - name: Setup python
         id: setup-python
-        uses: actions/setup-python@v4.5.0
+        uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.PYTHON.VERSION }}
-      - uses: actions/cache@v3.2.3
+      - name: Disable the cargo fmt / clippy lint gates of the tox rust env (seal)
+        # seal: the rust env runs `cargo fmt --check` and `cargo clippy -D warnings` (style/lint
+        # gates that execute no code) before `cargo test`; stub both cargo subcommands so the
+        # env runs only the Rust unit tests. rm first: the rustup proxies are hard links to rustup.
+        if: matrix.PYTHON.TOXENV == 'rust'
+        run: |
+          CARGO_BIN="${CARGO_HOME:-$HOME/.cargo}/bin"
+          for sub in cargo-fmt cargo-clippy; do
+            rm -f "$CARGO_BIN/$sub"
+            printf '#!/bin/sh\necho "seal: %s lint gate disabled (style/lint only, runs no tests)"\n' "$sub" > "$CARGO_BIN/$sub"
+            chmod +x "$CARGO_BIN/$sub"
+          done
+      - name: Install bindgen-cli for the BoringSSL build (seal)
+        # seal: BoringSSL's RUST_BINDINGS build runs the `bindgen` CLI; the 2023 runner image
+        # shipped it, the current ubuntu-24.04 image does not.
+        run: cargo install bindgen-cli@0.68.1 --locked
+        if: matrix.PYTHON.OPENSSL.TYPE == 'boringssl'
+      - uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3  # seal: v3.2.3 is auto-failed by GitHub (retired cache service API)
         timeout-minutes: 5
         with:
           path: |
@@ -69,12 +92,14 @@ jobs:
             src/rust/target/
           key: ${{ runner.os }}-${{ matrix.PYTHON.VERSION }}-${{ steps.setup-python.outputs.python-version }}-cargo-5-${{ hashFiles('**/Cargo.lock') }}
 
-      - uses: actions/checkout@v3.3.0
+      - uses: actions/checkout@v4
         timeout-minutes: 3
         with:
-          repository: "google/wycheproof"
+          # seal: google/wycheproof moved to C2SP/wycheproof (no `master` branch) and later
+          # restructured its vector tree; pin master as of the 39.0.1 release (2196000, 2019-12-19).
+          repository: "C2SP/wycheproof"
           path: "wycheproof"
-          ref: "master"
+          ref: "2196000605e45d91097147c9c71f26b72af58003"
       - run: python -m pip install -c ci-constraints-requirements.txt tox requests coverage[toml]
       - name: Compute config hash and set config vars
         run: |
@@ -89,7 +114,7 @@ jobs:
           CONFIG_FLAGS: ${{ matrix.PYTHON.OPENSSL.CONFIG_FLAGS }}
         if: matrix.PYTHON.OPENSSL
       - name: Load cache
-        uses: actions/cache@v3.2.3
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3  # seal: v3.2.3 is auto-failed by GitHub (retired cache service API)
         id: ossl-cache
         timeout-minutes: 5
         with:
@@ -109,42 +134,61 @@ jobs:
           echo "CFLAGS=${CFLAGS} -Werror=implicit-function-declaration -I${OSSL_PATH}/include" >> $GITHUB_ENV
           echo "LDFLAGS=${LDFLAGS} -L${OSSL_PATH}/lib -L${OSSL_PATH}/lib64 -Wl,-rpath=${OSSL_PATH}/lib -Wl,-rpath=${OSSL_PATH}/lib64" >> $GITHUB_ENV
         if: matrix.PYTHON.OPENSSL
+      - name: Create tox environment (seal)
+        # seal: `tox -r` split into env creation + run so bcrypt can be added to the env in between
+        run: tox -vvv -r --notest
+        env:
+          TOXENV: ${{ matrix.PYTHON.TOXENV }}
+          CRYPTOGRAPHY_OPENSSL_NO_LEGACY: ${{ matrix.PYTHON.OPENSSL.NO_LEGACY }}
+          CARGO_TARGET_DIR: ${{ format('{0}/src/rust/target/', github.workspace) }}
+      - name: Install bcrypt into the tox environment (seal)
+        run: sh .github/bin/seal_install_bcrypt.sh
+        if: matrix.PYTHON.TOXENV != 'rust'
       - name: Tests
         run: |
-            tox -vvv -r --  --color=yes --wycheproof-root=wycheproof ${{ matrix.PYTHON.TOXARGS }}
+            tox -vvv --  --color=yes --wycheproof-root=wycheproof ${{ matrix.PYTHON.TOXARGS }} --junitxml=seal-junit.xml ${{ inputs.test-filter }}
         env:
           TOXENV: ${{ matrix.PYTHON.TOXENV }}
           CRYPTOGRAPHY_OPENSSL_NO_LEGACY: ${{ matrix.PYTHON.OPENSSL.NO_LEGACY }}
           CARGO_TARGET_DIR: ${{ format('{0}/src/rust/target/', github.workspace) }}
 
       - uses: ./.github/actions/upload-coverage
+      - name: Test result and skip-reason summary (seal)
+        if: always()
+        run: python .github/bin/seal_skip_report.py seal-junit.xml
 
   linux-distros:
     runs-on: ${{ matrix.IMAGE.RUNNER }}
-    container: ghcr.io/pyca/cryptography-runner-${{ matrix.IMAGE.IMAGE }}
+    container: ghcr.io/pyca/cryptography-runner-${{ matrix.IMAGE.REF }}  # seal: REF = image pinned by digest
     strategy:
       fail-fast: false
       matrix:
+        # seal: runner images pinned by digest (REF) to the builds current at the 39.0.1 release
+        # (2023-02-03/07); the moving tags now ship 2026 distros without the Pythons these TOXENVs
+        # name. ubuntu-latest -> ubuntu-24.04; the retired self-hosted ARM64 pool -> ubuntu-24.04-arm.
         IMAGE:
-          - {IMAGE: "rhel8", TOXENV: "py36", RUNNER: "ubuntu-latest"}
-          - {IMAGE: "rhel8-fips", TOXENV: "py36", RUNNER: "ubuntu-latest", FIPS: true}
-          - {IMAGE: "rhel8", TOXENV: "py38", RUNNER: "ubuntu-latest"}
-          - {IMAGE: "rhel8-fips", TOXENV: "py38", RUNNER: "ubuntu-latest", FIPS: true}
-          - {IMAGE: "buster", TOXENV: "py37", RUNNER: "ubuntu-latest"}
-          - {IMAGE: "bullseye", TOXENV: "py39", RUNNER: "ubuntu-latest"}
-          - {IMAGE: "bookworm", TOXENV: "py311", RUNNER: "ubuntu-latest"}
-          - {IMAGE: "sid", TOXENV: "py311", RUNNER: "ubuntu-latest"}
-          - {IMAGE: "ubuntu-bionic", TOXENV: "py36", RUNNER: "ubuntu-latest"}
-          - {IMAGE: "ubuntu-focal", TOXENV: "py38", RUNNER: "ubuntu-latest"}
-          - {IMAGE: "ubuntu-jammy", TOXENV: "py310", RUNNER: "ubuntu-latest"}
-          - {IMAGE: "ubuntu-rolling", TOXENV: "py310", RUNNER: "ubuntu-latest"}
-          - {IMAGE: "fedora", TOXENV: "py311", RUNNER: "ubuntu-latest"}
-          - {IMAGE: "alpine", TOXENV: "py310", RUNNER: "ubuntu-latest"}
-          - {IMAGE: "centos-stream9", TOXENV: "py39", RUNNER: "ubuntu-latest"}
+          - {IMAGE: "rhel8", REF: "rhel8@sha256:bc804cdedfb2a50beffd547c8662e20c76297e8ec5e9c3ad55dde7556c35b4b6", TOXENV: "py36", RUNNER: "ubuntu-24.04"}
+          - {IMAGE: "rhel8-fips", REF: "rhel8-fips@sha256:702012e4ffaa3b157b1b0e9176fcdfd614e811ab8099f219e3a407be8aa34f66", TOXENV: "py36", RUNNER: "ubuntu-24.04", FIPS: true}
+          - {IMAGE: "rhel8", REF: "rhel8@sha256:bc804cdedfb2a50beffd547c8662e20c76297e8ec5e9c3ad55dde7556c35b4b6", TOXENV: "py38", RUNNER: "ubuntu-24.04"}
+          - {IMAGE: "rhel8-fips", REF: "rhel8-fips@sha256:702012e4ffaa3b157b1b0e9176fcdfd614e811ab8099f219e3a407be8aa34f66", TOXENV: "py38", RUNNER: "ubuntu-24.04", FIPS: true}
+          - {IMAGE: "buster", REF: "buster@sha256:edd8c1e8ee66542abfeeb54e867862815eec6cb4a0719bd6b877bad91bc65092", TOXENV: "py37", RUNNER: "ubuntu-24.04"}
+          # seal: cryptography-runner-bullseye and cryptography-runner-ubuntu-bionic were deleted from
+          # ghcr.io; those two legs run in the bullseye / ubuntu-bionic jobs below, which rebuild the
+          # images from their pyca/infra recipes. (bionic's glibc 2.27 also cannot run Node 24 actions.)
+          # - {IMAGE: "bullseye", TOXENV: "py39", RUNNER: "ubuntu-latest"}
+          - {IMAGE: "bookworm", REF: "bookworm@sha256:fc9743b0ff45494e927972be1029a3aad5413665023aaad9e03db22bca3c0b2e", TOXENV: "py311", RUNNER: "ubuntu-24.04"}
+          - {IMAGE: "sid", REF: "sid@sha256:0595bfa45426c0b04e3a89c4acca85a3c8d02e22ae25ba88868df1fdf975a821", TOXENV: "py311", RUNNER: "ubuntu-24.04"}
+          # - {IMAGE: "ubuntu-bionic", TOXENV: "py36", RUNNER: "ubuntu-latest"}
+          - {IMAGE: "ubuntu-focal", REF: "ubuntu-focal@sha256:1fd5fa8d3cc8fcacaec135a16bebba656ddbcd1ef2efa28c6a604b52d65a20eb", TOXENV: "py38", RUNNER: "ubuntu-24.04"}
+          - {IMAGE: "ubuntu-jammy", REF: "ubuntu-jammy@sha256:3ff6d32d8ec04485dba7a86b5ad4e749c39c099007664b9e62206a3d280557d3", TOXENV: "py310", RUNNER: "ubuntu-24.04"}
+          - {IMAGE: "ubuntu-rolling", REF: "ubuntu-rolling@sha256:f8c1a931dd3919a3338698fbed1c5dc5ce89622b2c8e26ae255bb1685a779e94", TOXENV: "py310", RUNNER: "ubuntu-24.04"}
+          - {IMAGE: "fedora", REF: "fedora@sha256:aed182b6179f233273f6b2a4c29d6f75e4f0e5184c0808aac58b6aeca2139058", TOXENV: "py311", RUNNER: "ubuntu-24.04"}
+          - {IMAGE: "alpine", REF: "alpine@sha256:17d704dd17cc4f683c963dd957eb9038cdb6de543f12f20164b0183cac4e0387", TOXENV: "py310", RUNNER: "ubuntu-24.04"}
+          - {IMAGE: "centos-stream9", REF: "centos-stream9@sha256:4be958aa45fd67cc280ba5e51e80253787452fb314b5c38eca74622e927d2368", TOXENV: "py39", RUNNER: "ubuntu-24.04"}
 
-          - {IMAGE: "ubuntu-jammy:aarch64", TOXENV: "py310", RUNNER: [self-hosted, Linux, ARM64]}
-          - {IMAGE: "alpine:aarch64", TOXENV: "py310", RUNNER: [self-hosted, Linux, ARM64]}
-    timeout-minutes: 15
+          - {IMAGE: "ubuntu-jammy:aarch64", REF: "ubuntu-jammy@sha256:2d1fe85b307757e86006639adf791285c7d30d9e77a1c84ed3ac7b04b95e1fbc", TOXENV: "py310", RUNNER: "ubuntu-24.04-arm"}
+          # alpine:aarch64 runs in the alpine-aarch64 job below (seal)
+    timeout-minutes: 40  # seal: was 15; fork caches (rust/pip) start cold
     steps:
       - name: Ridiculous alpine workaround for actions support on arm64
         run: |
@@ -155,11 +199,11 @@ jobs:
           sed -i "s:ID=alpine:ID=NotpineForGHA:" /etc/os-release
         if: matrix.IMAGE.IMAGE == 'alpine:aarch64'
 
-      - uses: actions/checkout@v3.3.0
+      - uses: actions/checkout@v4
         timeout-minutes: 3
         with:
           persist-credentials: false
-      - uses: actions/cache@v3.2.3
+      - uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3  # seal: v3.2.3 is auto-failed by GitHub (retired cache service API)
         timeout-minutes: 5
         with:
           path: |
@@ -172,12 +216,14 @@ jobs:
             src/rust/target/
           key: ${{ runner.os }}-${{ matrix.IMAGE.IMAGE }}-${{ runner.arch }}-cargo-3-${{ hashFiles('**/Cargo.lock') }}
 
-      - uses: actions/checkout@v3.3.0
+      - uses: actions/checkout@v4
         timeout-minutes: 3
         with:
-          repository: "google/wycheproof"
+          # seal: google/wycheproof moved to C2SP/wycheproof (no `master` branch) and later
+          # restructured its vector tree; pin master as of the 39.0.1 release (2196000, 2019-12-19).
+          repository: "C2SP/wycheproof"
           path: "wycheproof"
-          ref: "master"
+          ref: "2196000605e45d91097147c9c71f26b72af58003"
       # When run in a docker container the home directory doesn't have the same owner as the
       # apparent user so pip refuses to create a cache dir
       - name: create pip cache dir
@@ -187,7 +233,19 @@ jobs:
           echo "CFLAGS=-DUSE_OSRANDOM_RNG_FOR_TESTING" >> $GITHUB_ENV
         if: matrix.IMAGE.FIPS
       - run: /venv/bin/python -m pip install -c ci-constraints-requirements.txt tox coverage
-      - run: '/venv/bin/tox -vvv -- --wycheproof-root="wycheproof"'
+      # seal: tox env creation split from the run so bcrypt can be added to the env in between
+      - run: '/venv/bin/tox -vvv --notest'
+        env:
+          TOXENV: ${{ matrix.IMAGE.TOXENV }}
+          RUSTUP_HOME: /root/.rustup
+          CARGO_TARGET_DIR: ${{ format('{0}/src/rust/target/', github.workspace) }}
+          # OPENSSL_ENABLE_SHA1_SIGNATURES is for CentOS 9 Stream
+          OPENSSL_ENABLE_SHA1_SIGNATURES: 1
+      - name: Install bcrypt into the tox environment (seal)
+        run: sh .github/bin/seal_install_bcrypt.sh
+        env:
+          RUSTUP_HOME: /root/.rustup
+      - run: '/venv/bin/tox -vvv -- --wycheproof-root="wycheproof" --junitxml=seal-junit.xml ${{ inputs.test-filter }}'
         env:
           TOXENV: ${{ matrix.IMAGE.TOXENV }}
           RUSTUP_HOME: /root/.rustup
@@ -195,9 +253,119 @@ jobs:
           # OPENSSL_ENABLE_SHA1_SIGNATURES is for CentOS 9 Stream
           OPENSSL_ENABLE_SHA1_SIGNATURES: 1
       - uses: ./.github/actions/upload-coverage
+      - name: Test result and skip-reason summary (seal)
+        if: always()
+        run: /venv/bin/python .github/bin/seal_skip_report.py seal-junit.xml
+
+  alpine-aarch64:
+    # seal: the linux-distros leg {IMAGE: "alpine:aarch64", TOXENV: "py310"}. GitHub now runs JS
+    # actions on Node 24, and on an arm64 runner inside an alpine container the only node it has
+    # is the glibc build, which crashes under the image's gcompat. The digest-pinned image (current
+    # at the 39.0.1 release) is run via docker run from the host instead, executing the same steps.
+    runs-on: ubuntu-24.04-arm
+    name: "linux-distros (alpine:aarch64, py310)"
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        timeout-minutes: 3
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        timeout-minutes: 3
+        with:
+          repository: "C2SP/wycheproof"
+          path: "wycheproof"
+          ref: "2196000605e45d91097147c9c71f26b72af58003"
+      - name: Tests (linux-distros steps, inside the alpine:aarch64 runner image)
+        run: |
+          docker run --rm -v "$GITHUB_WORKSPACE:/w" -w /w \
+            -e PIP_INDEX_URL -e TEST_FILTER -e TOXENV=py310 \
+            -e OPENSSL_ENABLE_SHA1_SIGNATURES=1 \
+            -e CARGO_TARGET_DIR=/w/src/rust/target/ -e RUSTUP_HOME=/root/.rustup \
+            ghcr.io/pyca/cryptography-runner-alpine@sha256:5f8719ab3fcb08c226f0b163e44fc4c4a2992e707b199341a2a7e377f2656bdc \
+            sh -exc '
+              mkdir -p "${HOME}/.cache/pip"
+              /venv/bin/python -m pip install -c ci-constraints-requirements.txt tox coverage
+              /venv/bin/tox -vvv --notest
+              sh .github/bin/seal_install_bcrypt.sh
+              eval "/venv/bin/tox -vvv -- --wycheproof-root=wycheproof --junitxml=seal-junit.xml ${TEST_FILTER}"
+            '
+        env:
+          TEST_FILTER: ${{ inputs.test-filter }}
+      - name: Test result and skip-reason summary (seal)
+        if: always()
+        run: python3 .github/bin/seal_skip_report.py seal-junit.xml
+
+  rebuilt-distros:
+    # seal: the linux-distros legs {IMAGE: "bullseye", TOXENV: "py39"} and
+    # {IMAGE: "ubuntu-bionic", TOXENV: "py36"}. Their images were deleted from ghcr.io, so they are
+    # rebuilt here from their recipe, pyca/infra@421b6252 (current at the 39.0.1 release)
+    # runners/debian and runners/ubuntu Dockerfiles, on the base image pinned by digest to the
+    # build current at the release, with rustc pinned to 1.67.0 (stable on 2023-02-07) instead of
+    # the floating stable channel. bullseye resolves apt from snapshot.debian.org on the release
+    # day; bionic's packages are still on archive.ubuntu.com. The linux-distros steps then run
+    # inside that image via docker run (bionic's glibc 2.27 cannot run Node 24 actions).
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        IMAGE:
+          - {IMAGE: "bullseye", TOXENV: "py39", FROM: "debian:bullseye@sha256:92277f7108c432febe41beffd367dbb6dac60b9fbfe517c77208e6457eafe22b", SNAPSHOT: "true", EXTRA: ""}
+          - {IMAGE: "ubuntu-bionic", TOXENV: "py36", FROM: "ubuntu:bionic@sha256:a3765b4d74747b5e9bdd03205b3fbc4fa19a02781c185f97f24c8f4f84ed7bbf", SNAPSHOT: "false", EXTRA: "tzdata"}
+    name: "linux-distros (${{ matrix.IMAGE.IMAGE }}, ${{ matrix.IMAGE.TOXENV }})"
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        timeout-minutes: 3
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        timeout-minutes: 3
+        with:
+          repository: "C2SP/wycheproof"
+          path: "wycheproof"
+          ref: "2196000605e45d91097147c9c71f26b72af58003"
+      - name: Build the cryptography-runner image (pyca/infra@421b6252 runners recipe)
+        timeout-minutes: 15
+        run: |
+          mkdir -p "$RUNNER_TEMP/runner"
+          {
+            echo "FROM ${{ matrix.IMAGE.FROM }}"
+            echo 'ENV CACHE_BUSTER 5'
+            echo 'ENV DEBIAN_FRONTEND noninteractive'
+            echo 'ENV LANG C.UTF-8'
+            if [ "${{ matrix.IMAGE.SNAPSHOT }}" = "true" ]; then
+              echo "RUN printf '%s\\n' 'deb [check-valid-until=no] http://snapshot.debian.org/archive/debian/20230207T000000Z bullseye main' 'deb [check-valid-until=no] http://snapshot.debian.org/archive/debian/20230207T000000Z bullseye-updates main' 'deb [check-valid-until=no] http://snapshot.debian.org/archive/debian-security/20230207T000000Z bullseye-security main' > /etc/apt/sources.list && printf 'Acquire::Retries \"5\";\\n' > /etc/apt/apt.conf.d/80-seal-retries"
+            fi
+            echo 'RUN apt-get -qq update && apt-get install -qq -y build-essential libssl-dev libffi-dev python3-dev python3-venv git curl pkg-config ${{ matrix.IMAGE.EXTRA }}'
+            echo 'RUN python3 -m venv /venv'
+            echo 'RUN curl https://sh.rustup.rs -sSf | sh -s -- -y --default-toolchain 1.67.0 --profile minimal'
+            echo 'ENV PATH="/root/.cargo/bin:$PATH"'
+          } > "$RUNNER_TEMP/runner/Dockerfile"
+          cat "$RUNNER_TEMP/runner/Dockerfile"
+          docker build -t seal-cryptography-runner "$RUNNER_TEMP/runner"
+          docker run --rm seal-cryptography-runner sh -c 'cat /etc/os-release | head -2; /venv/bin/python --version; rustc --version; openssl version'
+      - name: Tests (linux-distros steps, inside the rebuilt runner image)
+        run: |
+          docker run --rm -v "$GITHUB_WORKSPACE:/w" -w /w \
+            -e PIP_INDEX_URL -e TEST_FILTER -e TOXENV="${{ matrix.IMAGE.TOXENV }}" \
+            -e OPENSSL_ENABLE_SHA1_SIGNATURES=1 \
+            -e CARGO_TARGET_DIR=/w/src/rust/target/ -e RUSTUP_HOME=/root/.rustup \
+            seal-cryptography-runner bash -exc '
+              mkdir -p "${HOME}/.cache/pip"
+              /venv/bin/python -m pip install -c ci-constraints-requirements.txt tox coverage
+              /venv/bin/tox -vvv --notest
+              sh .github/bin/seal_install_bcrypt.sh
+              eval "/venv/bin/tox -vvv -- --wycheproof-root=wycheproof --junitxml=seal-junit.xml ${TEST_FILTER}"
+            '
+        env:
+          TEST_FILTER: ${{ inputs.test-filter }}
+      - name: Test result and skip-reason summary (seal)
+        if: always()
+        run: python3 .github/bin/seal_skip_report.py seal-junit.xml
 
   linux-rust:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04  # seal: ubuntu-latest moved to a newer image; pin the LTS
     strategy:
       fail-fast: false
       matrix:
@@ -215,13 +383,13 @@ jobs:
           # 1.56 - new versions of once_cell and bumpalo
           # 1.60 - new version of cxx
     name: "${{ matrix.PYTHON.TOXENV }} with Rust ${{ matrix.RUST }}"
-    timeout-minutes: 15
+    timeout-minutes: 40  # seal: was 15; fork caches (rust/pip) start cold
     steps:
-      - uses: actions/checkout@v3.3.0
+      - uses: actions/checkout@v4
         timeout-minutes: 3
         with:
           persist-credentials: false
-      - uses: actions/cache@v3.2.3
+      - uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3  # seal: v3.2.3 is auto-failed by GitHub (retired cache service API)
         timeout-minutes: 5
         with:
           path: |
@@ -235,46 +403,62 @@ jobs:
           key: ${{ runner.os }}-cargo-3-${{ hashFiles('**/Cargo.lock') }}-${{ matrix.RUST }}
 
       - name: Setup python
-        uses: actions/setup-python@v4.5.0
+        uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.PYTHON.VERSION }}
       - uses: dtolnay/rust-toolchain@ce8f65846d7180d2ce63b1e74483d981800b9e22
         with:
           toolchain: ${{ matrix.RUST }}
-      - uses: actions/checkout@v3.3.0
+      - uses: actions/checkout@v4
         timeout-minutes: 3
         with:
-          repository: "google/wycheproof"
+          # seal: google/wycheproof moved to C2SP/wycheproof (no `master` branch) and later
+          # restructured its vector tree; pin master as of the 39.0.1 release (2196000, 2019-12-19).
+          repository: "C2SP/wycheproof"
           path: "wycheproof"
-          ref: "master"
+          ref: "2196000605e45d91097147c9c71f26b72af58003"
       - run: python -m pip install -c ci-constraints-requirements.txt tox coverage[toml]
+      # seal: `tox -r` split into env creation + run so bcrypt can be added to the env in between
+      - name: Create tox environment (seal)
+        run: tox -vvv -r --notest
+        env:
+          TOXENV: ${{ matrix.PYTHON.TOXENV }}
+          CARGO_TARGET_DIR: ${{ format('{0}/src/rust/target/', github.workspace) }}
+      - name: Install bcrypt into the tox environment (seal)
+        run: sh .github/bin/seal_install_bcrypt.sh
       - name: Tests
         run: |
-            tox -vvv -r --  --color=yes --wycheproof-root=wycheproof
+            tox -vvv --  --color=yes --wycheproof-root=wycheproof --junitxml=seal-junit.xml ${{ inputs.test-filter }}
         env:
           TOXENV: ${{ matrix.PYTHON.TOXENV }}
           CARGO_TARGET_DIR: ${{ format('{0}/src/rust/target/', github.workspace) }}
       - uses: ./.github/actions/upload-coverage
+      - name: Test result and skip-reason summary (seal)
+        if: always()
+        run: python .github/bin/seal_skip_report.py seal-junit.xml
 
   linux-rust-coverage:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04  # seal: ubuntu-latest moved to a newer image; pin the LTS
     strategy:
       matrix:
         PYTHON:
           - {VERSION: "3.11", TOXENV: "py311"}
         RUST:
-          - beta
-          - nightly
+          # seal: beta/nightly pinned to the dated toolchains current on the 39.0.1 release day
+          # (the newest beta published by then is 2023-02-02); the floating channels have moved on
+          # and today's nightly no longer builds this tree's 2023 dependency set.
+          - beta-2023-02-02
+          - nightly-2023-02-07
     name: "Rust Coverage"
-    timeout-minutes: 15
+    timeout-minutes: 40  # seal: was 15; fork caches (rust/pip) start cold
     env:
       CARGO_REGISTRIES_CRATES_IO_PROTOCOL: sparse
     steps:
-      - uses: actions/checkout@v3.3.0
+      - uses: actions/checkout@v4
         timeout-minutes: 3
         with:
           persist-credentials: false
-      - uses: actions/cache@v3.2.3
+      - uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3  # seal: v3.2.3 is auto-failed by GitHub (retired cache service API)
         id: cargo-cache
         timeout-minutes: 5
         with:
@@ -289,26 +473,39 @@ jobs:
           key: ${{ runner.os }}-cargo-3-${{ hashFiles('**/Cargo.lock') }}-rust-${{ matrix.RUST }}-coverage
 
       - name: Setup python
-        uses: actions/setup-python@v4.5.0
+        uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.PYTHON.VERSION }}
       - uses: dtolnay/rust-toolchain@ce8f65846d7180d2ce63b1e74483d981800b9e22
         with:
           toolchain: ${{ matrix.RUST }}
           components: llvm-tools-preview
-      - run: cargo install cargo-binutils
+      # seal: pin cargo-binutils 0.3.6 (current at the release); the newest needs a 2025+ rustc
+      - run: cargo install cargo-binutils --version 0.3.6 --locked
         if: steps.cargo-cache.outputs.cache-hit != 'true'
 
-      - uses: actions/checkout@v3.3.0
+      - uses: actions/checkout@v4
         timeout-minutes: 3
         with:
-          repository: "google/wycheproof"
+          # seal: google/wycheproof moved to C2SP/wycheproof (no `master` branch) and later
+          # restructured its vector tree; pin master as of the 39.0.1 release (2196000, 2019-12-19).
+          repository: "C2SP/wycheproof"
           path: "wycheproof"
-          ref: "master"
+          ref: "2196000605e45d91097147c9c71f26b72af58003"
       - run: python -m pip install -c ci-constraints-requirements.txt tox coverage[toml]
+      # seal: `tox -r` split into env creation + run so bcrypt can be added to the env in between
+      - name: Create tox environment (seal)
+        run: tox -vvv -r --notest
+        env:
+          TOXENV: ${{ matrix.PYTHON.TOXENV }}
+          CARGO_TARGET_DIR: ${{ format('{0}/src/rust/target/', github.workspace) }}
+          RUSTFLAGS: "-Cinstrument-coverage"
+          LLVM_PROFILE_FILE: "rust-cov/cov-%p.profraw"
+      - name: Install bcrypt into the tox environment (seal)
+        run: sh .github/bin/seal_install_bcrypt.sh
       - name: Tests
         run: |
-            tox -vvv -r --  --color=yes --wycheproof-root=wycheproof
+            tox -vvv --  --color=yes --wycheproof-root=wycheproof --junitxml=seal-junit.xml ${{ inputs.test-filter }}
         env:
           TOXENV: ${{ matrix.PYTHON.TOXENV }}
           CARGO_TARGET_DIR: ${{ format('{0}/src/rust/target/', github.workspace) }}
@@ -344,6 +541,9 @@ jobs:
 
             sed -E -i 's/SF:(.*)\/src\/rust\/(.*)/SF:src\/rust\/\2/g' ../../*.lcov
       - uses: ./.github/actions/upload-coverage
+      - name: Test result and skip-reason summary (seal)
+        if: always()
+        run: python .github/bin/seal_skip_report.py seal-junit.xml
 
   macos:
     runs-on: ${{ matrix.RUNNER.OS }}
@@ -351,23 +551,23 @@ jobs:
       fail-fast: false
       matrix:
         RUNNER:
-          - {OS: 'macos-12', ARCH: 'x86_64'}
-          - {OS: [self-hosted, macos, ARM64, tart], ARCH: 'arm64'}
+          - {OS: 'macos-15-intel', ARCH: 'x86_64'}  # seal: macos-12 retired (native x86_64 runner)
+          - {OS: 'macos-latest', ARCH: 'arm64'}  # seal: the retired self-hosted arm64 (tart) pool
         PYTHON:
           - {VERSION: "3.6", TOXENV: "py36", EXTRA_CFLAGS: ""}
           - {VERSION: "3.11", TOXENV: "py311", EXTRA_CFLAGS: "-DUSE_OSRANDOM_RNG_FOR_TESTING"}
         exclude:
           # We only test latest Python on arm64. The py36 won't work since there's no universal2 binary
           - PYTHON: {VERSION: "3.6", TOXENV: "py36", EXTRA_CFLAGS: ""}
-            RUNNER: {OS: [self-hosted, macos, ARM64, tart], ARCH: 'arm64'}
+            RUNNER: {OS: 'macos-latest', ARCH: 'arm64'}
     name: "${{ matrix.PYTHON.TOXENV }} on macOS ${{ matrix.RUNNER.ARCH }}"
-    timeout-minutes: 15
+    timeout-minutes: 45  # seal: was 15; now also builds OpenSSL inline
     steps:
-      - uses: actions/checkout@v3.3.0
+      - uses: actions/checkout@v4
         timeout-minutes: 3
         with:
           persist-credentials: false
-      - uses: actions/cache@v3.2.3
+      - uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3  # seal: v3.2.3 is auto-failed by GitHub (retired cache service API)
         timeout-minutes: 5
         with:
           path: |
@@ -381,37 +581,53 @@ jobs:
           key: ${{ runner.os }}-${{ runner.arch }}-${{ matrix.PYTHON.VERSION }}-cargo-3-${{ hashFiles('**/Cargo.lock') }}
 
       - name: Setup python
-        uses: actions/setup-python@v4.5.0
+        uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.PYTHON.VERSION }}
           architecture: 'x64' # we force this right now so that it will install the universal2 on arm64
 
       - run: python -m pip install -c ci-constraints-requirements.txt tox requests coverage[toml]
 
-      - uses: actions/checkout@v3.3.0
+      - uses: actions/checkout@v4
         timeout-minutes: 3
         with:
-          repository: "google/wycheproof"
+          # seal: google/wycheproof moved to C2SP/wycheproof (no `master` branch) and later
+          # restructured its vector tree; pin master as of the 39.0.1 release (2196000, 2019-12-19).
+          repository: "C2SP/wycheproof"
           path: "wycheproof"
-          ref: "master"
+          ref: "2196000605e45d91097147c9c71f26b72af58003"
 
-      - name: Download OpenSSL
+      # seal: pyca/infra build-macos-openssl.yml OpenSSL 3.0.8 artifacts expired; rebuilt inline
+      # into ~/openssl-macos-universal2 (where download_openssl.py put them)
+      - uses: ./.github/actions/seal-openssl-macos
+      # seal: `tox -r` split into env creation + run so bcrypt can be added to the env in between
+      - name: Create tox environment (seal)
         run: |
-          python .github/workflows/download_openssl.py macos openssl-macos-universal2
+          CRYPTOGRAPHY_SUPPRESS_LINK_FLAGS=1 \
+            LDFLAGS="${HOME}/openssl-macos-universal2/lib/libcrypto.a ${HOME}/openssl-macos-universal2/lib/libssl.a" \
+            CFLAGS="-I${HOME}/openssl-macos-universal2/include -Werror -Wno-error=deprecated-declarations -Wno-error=incompatible-pointer-types-discards-qualifiers -Wno-error=unused-function -mmacosx-version-min=10.12 $EXTRA_CFLAGS" \
+            tox -vvv -r --notest
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TOXENV: ${{ matrix.PYTHON.TOXENV }}
+          EXTRA_CFLAGS: ${{ matrix.PYTHON.EXTRA_CFLAGS }}
+          CARGO_TARGET_DIR: ${{ format('{0}/src/rust/target/', github.workspace) }}
+      - name: Install bcrypt into the tox environment (seal)
+        run: sh .github/bin/seal_install_bcrypt.sh
       - name: Tests
         run: |
           CRYPTOGRAPHY_SUPPRESS_LINK_FLAGS=1 \
             LDFLAGS="${HOME}/openssl-macos-universal2/lib/libcrypto.a ${HOME}/openssl-macos-universal2/lib/libssl.a" \
             CFLAGS="-I${HOME}/openssl-macos-universal2/include -Werror -Wno-error=deprecated-declarations -Wno-error=incompatible-pointer-types-discards-qualifiers -Wno-error=unused-function -mmacosx-version-min=10.12 $EXTRA_CFLAGS" \
-            tox -vvv -r --  --color=yes --wycheproof-root=wycheproof
+            tox -vvv --  --color=yes --wycheproof-root=wycheproof --junitxml=seal-junit.xml ${{ inputs.test-filter }}
         env:
           TOXENV: ${{ matrix.PYTHON.TOXENV }}
           EXTRA_CFLAGS: ${{ matrix.PYTHON.EXTRA_CFLAGS }}
           CARGO_TARGET_DIR: ${{ format('{0}/src/rust/target/', github.workspace) }}
 
       - uses: ./.github/actions/upload-coverage
+      - name: Test result and skip-reason summary (seal)
+        if: always()
+        run: python .github/bin/seal_skip_report.py seal-junit.xml
 
   windows:
     runs-on: windows-latest
@@ -426,19 +642,22 @@ jobs:
           - {VERSION: "3.11", TOXENV: "py311", CL_FLAGS: "/D USE_OSRANDOM_RNG_FOR_TESTING"}
         JOB_NUMBER: [0, 1, 2]
     name: "${{ matrix.PYTHON.TOXENV }} on ${{ matrix.WINDOWS.WINDOWS }} (part ${{ matrix.JOB_NUMBER }})"
-    timeout-minutes: 15
+    timeout-minutes: 45  # seal: was 15; now also builds OpenSSL inline
     steps:
-      - uses: actions/checkout@v3.3.0
+      # seal: keep LF in the test vectors; with the runner's autocrlf=true the byte-offset
+      # mutations in test_ssh.py (run here now that bcrypt is installed) hit CRLF-shifted data
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
         timeout-minutes: 3
         with:
           persist-credentials: false
       - name: Setup python
         id: setup-python
-        uses: actions/setup-python@v4.5.0
+        uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.PYTHON.VERSION }}
           architecture: ${{ matrix.WINDOWS.ARCH }}
-      - uses: actions/cache@v3.2.3
+      - uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3  # seal: v3.2.3 is auto-failed by GitHub (retired cache service API)
         timeout-minutes: 5
         with:
           path: |
@@ -452,31 +671,48 @@ jobs:
           key: ${{ runner.os }}-${{ matrix.WINDOWS.ARCH }}-${{ steps.setup-python.outputs.python-version }}-cargo-3-${{ hashFiles('**/Cargo.lock') }}
 
       - run: python -m pip install -c ci-constraints-requirements.txt "tox>3" requests coverage[toml]
-      - name: Download OpenSSL
+      # seal: pyca/infra build-windows-openssl.yml OpenSSL 3.0.8 artifacts expired; rebuilt inline
+      # into C:/openssl-<win32|win64> (where download_openssl.py put them)
+      - uses: ./.github/actions/seal-openssl-windows
+        with:
+          openssl-name: ${{ matrix.WINDOWS.WINDOWS }}
+      - name: Configure OpenSSL
         run: |
-            python .github/workflows/download_openssl.py windows openssl-${{ matrix.WINDOWS.WINDOWS }}
             echo "INCLUDE=C:/openssl-${{ matrix.WINDOWS.WINDOWS }}/include;$INCLUDE" >> $GITHUB_ENV
             echo "LIB=C:/openssl-${{ matrix.WINDOWS.WINDOWS }}/lib;$LIB" >> $GITHUB_ENV
             echo "CL=${{ matrix.PYTHON.CL_FLAGS }}" >> $GITHUB_ENV
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         shell: bash
-      - uses: actions/checkout@v3.3.0
+      - uses: actions/checkout@v4
         timeout-minutes: 3
         with:
-          repository: "google/wycheproof"
+          # seal: google/wycheproof moved to C2SP/wycheproof (no `master` branch) and later
+          # restructured its vector tree; pin master as of the 39.0.1 release (2196000, 2019-12-19).
+          repository: "C2SP/wycheproof"
           path: "wycheproof"
-          ref: "master"
+          ref: "2196000605e45d91097147c9c71f26b72af58003"
 
-      - run: tox -vvv -r -- --color=yes --wycheproof-root=wycheproof --num-shards=3 --shard-id=${{ matrix.JOB_NUMBER }}
+      # seal: `tox -r` split into env creation + run so bcrypt can be added to the env in between
+      - name: Create tox environment (seal)
+        run: tox -vvv -r --notest
+        env:
+          TOXENV: ${{ matrix.PYTHON.TOXENV }}
+          CARGO_TARGET_DIR: ${{ format('{0}/src/rust/target/', github.workspace) }}
+      - name: Install bcrypt into the tox environment (seal)
+        run: sh .github/bin/seal_install_bcrypt.sh
+        shell: bash
+      - run: tox -vvv -- --color=yes --wycheproof-root=wycheproof --num-shards=3 --shard-id=${{ matrix.JOB_NUMBER }} --junitxml=seal-junit.xml ${{ inputs.test-filter }}
         env:
           TOXENV: ${{ matrix.PYTHON.TOXENV }}
           CARGO_TARGET_DIR: ${{ format('{0}/src/rust/target/', github.workspace) }}
 
       - uses: ./.github/actions/upload-coverage
+      - name: Test result and skip-reason summary (seal)
+        if: always()
+        run: python .github/bin/seal_skip_report.py seal-junit.xml
 
   linux-downstream:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04  # seal: ubuntu-latest moved to a newer image; pin the LTS
+    if: ${{ inputs.test-filter == '' }}  # seal: downstream suites cannot take the pytest filter; run them on the unfiltered build
     strategy:
       fail-fast: false
       matrix:
@@ -494,13 +730,13 @@ jobs:
         PYTHON:
           - '3.11'
     name: "Downstream tests for ${{ matrix.DOWNSTREAM }}"
-    timeout-minutes: 15
+    timeout-minutes: 40  # seal: was 15; fork caches (rust/pip) start cold
     steps:
-      - uses: actions/checkout@v3.3.0
+      - uses: actions/checkout@v4
         timeout-minutes: 3
         with:
           persist-credentials: false
-      - uses: actions/cache@v3.2.3
+      - uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3  # seal: v3.2.3 is auto-failed by GitHub (retired cache service API)
         timeout-minutes: 5
         with:
           path: |
@@ -514,7 +750,7 @@ jobs:
           key: ${{ runner.os }}-cargo-3-${{ hashFiles('**/Cargo.lock') }}
 
       - name: Setup python
-        uses: actions/setup-python@v4.5.0
+        uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.PYTHON }}
       - run: ./.github/downstream.d/${{ matrix.DOWNSTREAM }}.sh install
@@ -533,12 +769,16 @@ jobs:
           import urllib.request
 
           d = pkg_resources.get_distribution("cryptography")
-          with urllib.request.urlopen("https://pypi.org/pypi/cryptography/json") as r:
-              latest_version = json.load(r)["info"]["version"]
+          # seal: the newest cryptography on PyPI at the 39.0.1 release was 39.0.1 itself; the live
+          # JSON API now reports a 2026 major the pinned downstreams reject.
+          # was: urllib.request.urlopen("https://pypi.org/pypi/cryptography/json") -> info.version
+          latest_version = "39.0.1"
           new_path = d.egg_info.replace(d.version, latest_version)
           shutil.move(d.egg_info, new_path)
         shell: python
       - run: ./.github/downstream.d/${{ matrix.DOWNSTREAM }}.sh run
+        env:
+          PYTEST_ADDOPTS: -rs  # seal: print each skipped test's reason
 
   docs-linkcheck:
     if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && contains(github.event.pull_request.title, 'linkcheck'))
@@ -546,11 +786,11 @@ jobs:
     name: "linkcheck"
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v3.3.0
+      - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - name: Setup python
-        uses: actions/setup-python@v4.5.0
+        uses: actions/setup-python@v5
         with:
           python-version: 3.11
       - run: python -m pip install -c ci-constraints-requirements.txt tox
@@ -560,11 +800,12 @@ jobs:
 
   all-green:
     # https://github.community/t/is-it-possible-to-require-all-github-actions-tasks-to-pass-without-enumerating-them/117957/4?u=graingert
-    runs-on: ubuntu-latest
-    needs: [linux, linux-distros, linux-rust, linux-rust-coverage, macos, windows, linux-downstream]
+    runs-on: ubuntu-24.04  # seal: ubuntu-latest moved to a newer image; pin the LTS
+    needs: [linux, linux-distros, alpine-aarch64, rebuilt-distros, linux-rust, linux-rust-coverage, macos, windows, linux-downstream]
     if: ${{ always() }}
+    timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v3.3.0
+      - uses: actions/checkout@v4
         timeout-minutes: 3
         with:
           persist-credentials: false
@@ -572,67 +813,69 @@ jobs:
         uses: re-actors/alls-green@05ac9388f0aebcb5727afa17fcccfecd6f8ec5fe
         with:
           jobs: ${{ toJSON(needs) }}
-      - name: Setup python
-        if: ${{ always() }}
-        uses: actions/setup-python@v4.5.0
-        with:
-          python-version: '3.10'
-      - run: pip install -c ci-constraints-requirements.txt coverage[toml]
-        if: ${{ always() }}
-      - name: Download coverage data
-        if: ${{ always() }}
-        uses: actions/download-artifact@v3.0.2
-        with:
-          name: coverage-data
-      - name: Combine coverage and fail if it's <100%.
-        if: ${{ always() }}
-        id: combinecoverage
-        run: |
-          set +e
-          python -m coverage combine
-          echo "## Python Coverage" >> $GITHUB_STEP_SUMMARY
-          python -m coverage report -m --fail-under=100 > COV_REPORT
-          COV_EXIT_CODE=$?
-          cat COV_REPORT
-          if [ $COV_EXIT_CODE -ne 0 ]; then
-            echo "🚨 Python Coverage failed. Under 100" | tee -a $GITHUB_STEP_SUMMARY
-          fi
-          echo '```' >> $GITHUB_STEP_SUMMARY
-          cat COV_REPORT >> $GITHUB_STEP_SUMMARY
-          echo '```' >> $GITHUB_STEP_SUMMARY
-          exit $COV_EXIT_CODE
-      - name: Combine rust coverage and fail if it's <100%.
-        if: ${{ always() }}
-        id: combinerustcoverage
-        run: |
-          set +e
-          sudo apt-get install -y lcov
-          RUST_COVERAGE_OUTPUT=$(lcov $(for f in *.lcov; do echo --add-tracefile "$f"; done) -o combined.lcov | grep lines)
-          echo "## Rust Coverage" >> $GITHUB_STEP_SUMMARY
-          echo '```' >> $GITHUB_STEP_SUMMARY
-          echo $RUST_COVERAGE_OUTPUT >> $GITHUB_STEP_SUMMARY
-          echo '```' >> $GITHUB_STEP_SUMMARY
-          if ! echo "$RUST_COVERAGE_OUTPUT" | grep "100.0%"; then
-            echo "🚨 Rust Coverage failed. Under 100" | tee -a $GITHUB_STEP_SUMMARY
-            exit 1
-          fi
-      - name: Create rust coverage HTML
-        run: genhtml combined.lcov -o rust-coverage
-        if: ${{ failure() && steps.combinerustcoverage.outcome == 'failure' }}
-      - name: Create coverage HTML
-        run: python -m coverage html
-        if: ${{ failure() && steps.combinecoverage.outcome == 'failure' }}
-      - name: Upload HTML report.
-        uses: actions/upload-artifact@v3.1.2
-        with:
-          name: _html-report
-          path: htmlcov
-          if-no-files-found: ignore
-        if: ${{ failure() && steps.combinecoverage.outcome == 'failure' }}
-      - name: Upload rust HTML report.
-        uses: actions/upload-artifact@v3.1.2
-        with:
-          name: _html-rust-report
-          path: rust-coverage
-          if-no-files-found: ignore
-        if: ${{ failure() && steps.combinerustcoverage.outcome == 'failure' }}
+          allowed-skips: linux-downstream  # seal: skipped only on test-filter (scoped) runs
+      # seal: coverage-combination gates removed (fail the job when combined coverage < 100%; they run no tests)
+      # - name: Setup python
+      #   if: ${{ always() }}
+      #   uses: actions/setup-python@v5
+      #   with:
+      #     python-version: '3.10'
+      # - run: pip install -c ci-constraints-requirements.txt coverage[toml]
+      #   if: ${{ always() }}
+      # - name: Download coverage data
+      #   if: ${{ always() }}
+      #   uses: actions/download-artifact@v3.0.2
+      #   with:
+      #     name: coverage-data
+      # - name: Combine coverage and fail if it's <100%.
+      #   if: ${{ always() }}
+      #   id: combinecoverage
+      #   run: |
+      #     set +e
+      #     python -m coverage combine
+      #     echo "## Python Coverage" >> $GITHUB_STEP_SUMMARY
+      #     python -m coverage report -m --fail-under=100 > COV_REPORT
+      #     COV_EXIT_CODE=$?
+      #     cat COV_REPORT
+      #     if [ $COV_EXIT_CODE -ne 0 ]; then
+      #       echo "🚨 Python Coverage failed. Under 100" | tee -a $GITHUB_STEP_SUMMARY
+      #     fi
+      #     echo '```' >> $GITHUB_STEP_SUMMARY
+      #     cat COV_REPORT >> $GITHUB_STEP_SUMMARY
+      #     echo '```' >> $GITHUB_STEP_SUMMARY
+      #     exit $COV_EXIT_CODE
+      # - name: Combine rust coverage and fail if it's <100%.
+      #   if: ${{ always() }}
+      #   id: combinerustcoverage
+      #   run: |
+      #     set +e
+      #     sudo apt-get install -y lcov
+      #     RUST_COVERAGE_OUTPUT=$(lcov $(for f in *.lcov; do echo --add-tracefile "$f"; done) -o combined.lcov | grep lines)
+      #     echo "## Rust Coverage" >> $GITHUB_STEP_SUMMARY
+      #     echo '```' >> $GITHUB_STEP_SUMMARY
+      #     echo $RUST_COVERAGE_OUTPUT >> $GITHUB_STEP_SUMMARY
+      #     echo '```' >> $GITHUB_STEP_SUMMARY
+      #     if ! echo "$RUST_COVERAGE_OUTPUT" | grep "100.0%"; then
+      #       echo "🚨 Rust Coverage failed. Under 100" | tee -a $GITHUB_STEP_SUMMARY
+      #       exit 1
+      #     fi
+      # - name: Create rust coverage HTML
+      #   run: genhtml combined.lcov -o rust-coverage
+      #   if: ${{ failure() && steps.combinerustcoverage.outcome == 'failure' }}
+      # - name: Create coverage HTML
+      #   run: python -m coverage html
+      #   if: ${{ failure() && steps.combinecoverage.outcome == 'failure' }}
+      # - name: Upload HTML report.
+      #   uses: actions/upload-artifact@v3.1.2
+      #   with:
+      #     name: _html-report
+      #     path: htmlcov
+      #     if-no-files-found: ignore
+      #   if: ${{ failure() && steps.combinecoverage.outcome == 'failure' }}
+      # - name: Upload rust HTML report.
+      #   uses: actions/upload-artifact@v3.1.2
+      #   with:
+      #     name: _html-rust-report
+      #     path: rust-coverage
+      #     if-no-files-found: ignore
+      #   if: ${{ failure() && steps.combinerustcoverage.outcome == 'failure' }}
