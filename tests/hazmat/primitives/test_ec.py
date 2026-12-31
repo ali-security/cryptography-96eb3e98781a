@@ -1232,3 +1232,136 @@ class TestECDH:
 
         with pytest.raises(ValueError):
             key.exchange(ec.ECDH(), public_key)
+
+
+def test_invalid_sect_public_keys(backend):
+    _skip_curve_unsupported(backend, ec.SECT571K1())
+    public_numbers = ec.EllipticCurvePublicNumbers(1, 1, ec.SECT571K1())
+    with pytest.raises(ValueError):
+        public_numbers.public_key()
+
+    point = binascii.unhexlify(
+        b"0400000000000000000000000000000000000000000000000000000000000000000"
+        b"0000000000000000000000000000000000000000000000000000000000000000000"
+        b"0000000000010000000000000000000000000000000000000000000000000000000"
+        b"0000000000000000000000000000000000000000000000000000000000000000000"
+        b"0000000000000000000001"
+    )
+    with pytest.raises(ValueError):
+        ec.EllipticCurvePublicKey.from_encoded_point(ec.SECT571K1(), point)
+
+    der = binascii.unhexlify(
+        b"3081a7301006072a8648ce3d020106052b810400260381920004000000000000000"
+        b"0000000000000000000000000000000000000000000000000000000000000000000"
+        b"0000000000000000000000000000000000000000000000000000000000000100000"
+        b"0000000000000000000000000000000000000000000000000000000000000000000"
+        b"0000000000000000000000000000000000000000000000000000000000000000000"
+        b"00001"
+    )
+    with pytest.raises(ValueError):
+        serialization.load_der_public_key(der)
+
+    pem = textwrap.dedent(
+        """\
+        -----BEGIN PUBLIC KEY-----
+        MIGnMBAGByqGSM49AgEGBSuBBAAmA4GSAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+        AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+        AAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+        AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE=
+        -----END PUBLIC KEY-----
+        """
+    ).encode()
+    with pytest.raises(ValueError):
+        serialization.load_pem_public_key(pem)
+
+
+_SECT_KOBLITZ_CURVES = [
+    ec.SECT163K1(),
+    ec.SECT233K1(),
+    ec.SECT283K1(),
+    ec.SECT409K1(),
+    ec.SECT571K1(),
+]
+
+
+def _to_pem_public_key(der: bytes) -> bytes:
+    b64 = binascii.b2a_base64(der, newline=False)
+    return (
+        b"-----BEGIN PUBLIC KEY-----\n"
+        + b"".join(b64[i : i + 64] + b"\n" for i in range(0, len(b64), 64))
+        + b"-----END PUBLIC KEY-----\n"
+    )
+
+
+def _sect_public_key_encodings(backend, curve):
+    """
+    Return the uncompressed point and SubjectPublicKeyInfo DER of a freshly
+    generated valid key on ``curve``, plus the same two encodings with the
+    point swapped for (0, 1). On the Koblitz SECT curves (cofactor 2 or 4)
+    (0, 1) lies on the curve but has order 2, so it is outside the
+    prime-order subgroup.
+    """
+    good_key = ec.generate_private_key(curve, backend).public_key()
+    good_point = good_key.public_bytes(
+        serialization.Encoding.X962,
+        serialization.PublicFormat.UncompressedPoint,
+    )
+    field_len = (len(good_point) - 1) // 2
+    bad_point = (
+        b"\x04"
+        + (0).to_bytes(field_len, "big")
+        + (1).to_bytes(field_len, "big")
+    )
+    good_der = good_key.public_bytes(
+        serialization.Encoding.DER,
+        serialization.PublicFormat.SubjectPublicKeyInfo,
+    )
+    assert good_der.endswith(good_point)
+    bad_der = good_der[: -len(good_point)] + bad_point
+    return good_key, good_point, good_der, bad_point, bad_der
+
+
+@pytest.mark.parametrize("curve", _SECT_KOBLITZ_CURVES)
+@pytest.mark.parametrize(
+    "loader", ["public_numbers", "encoded_point", "der", "pem"]
+)
+def test_small_subgroup_sect_public_keys_rejected(backend, curve, loader):
+    # Every way of constructing a public key from untrusted input must
+    # reject a point outside the prime-order subgroup.
+    _skip_curve_unsupported(backend, curve)
+    _, _, _, bad_point, bad_der = _sect_public_key_encodings(backend, curve)
+
+    with pytest.raises(ValueError, match="Invalid EC key"):
+        if loader == "public_numbers":
+            ec.EllipticCurvePublicNumbers(0, 1, curve).public_key(backend)
+        elif loader == "encoded_point":
+            ec.EllipticCurvePublicKey.from_encoded_point(curve, bad_point)
+        elif loader == "der":
+            serialization.load_der_public_key(bad_der, backend)
+        else:
+            assert loader == "pem"
+            serialization.load_pem_public_key(
+                _to_pem_public_key(bad_der), backend
+            )
+
+
+@pytest.mark.parametrize("curve", _SECT_KOBLITZ_CURVES)
+def test_valid_sect_public_keys_load(backend, curve):
+    # Points in the prime-order subgroup keep loading on every path.
+    _skip_curve_unsupported(backend, curve)
+    good_key, good_point, good_der, _, _ = _sect_public_key_encodings(
+        backend, curve
+    )
+    good_numbers = good_key.public_numbers()
+
+    assert good_numbers.public_key(backend).public_numbers() == good_numbers
+    loaded = ec.EllipticCurvePublicKey.from_encoded_point(curve, good_point)
+    assert loaded.public_numbers() == good_numbers
+    for loaded in (
+        serialization.load_der_public_key(good_der, backend),
+        serialization.load_pem_public_key(
+            _to_pem_public_key(good_der), backend
+        ),
+    ):
+        assert isinstance(loaded, ec.EllipticCurvePublicKey)
+        assert loaded.public_numbers() == good_numbers

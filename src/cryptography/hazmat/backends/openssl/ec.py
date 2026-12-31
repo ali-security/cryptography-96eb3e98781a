@@ -83,6 +83,33 @@ def _check_key_infinity(backend: "Backend", ec_cdata) -> None:
         )
 
 
+def _check_key_subgroup(backend: "Backend", ec_cdata) -> None:
+    """
+    Reject public keys whose point does not lie in the prime-order subgroup.
+
+    On curves with a cofactor other than 1 (the binary SECT curves) a point
+    can be on the curve and yet belong to a small-order subgroup, which
+    enables small-subgroup attacks against ECDH and ECDSA. For those curves
+    run OpenSSL's full key check, which includes the subgroup order check.
+    """
+    group = backend._lib.EC_KEY_get0_group(ec_cdata)
+    backend.openssl_assert(group != backend._ffi.NULL)
+    with backend._tmp_bn_ctx() as bn_ctx:
+        cofactor = backend._lib.BN_CTX_get(bn_ctx)
+        backend.openssl_assert(cofactor != backend._ffi.NULL)
+        res = backend._lib.EC_GROUP_get_cofactor(group, cofactor, bn_ctx)
+        backend.openssl_assert(res == 1)
+        cofactor_is_one = backend._bn_to_int(cofactor) == 1
+
+    if not cofactor_is_one:
+        res = backend._lib.EC_KEY_check_key(ec_cdata)
+        if res != 1:
+            backend._consume_errors()
+            raise ValueError(
+                "Invalid EC key (key out of range, infinity, etc.)"
+            )
+
+
 def _sn_to_elliptic_curve(backend: "Backend", sn: str) -> ec.EllipticCurve:
     try:
         return ec._CURVE_TYPES[sn]()
